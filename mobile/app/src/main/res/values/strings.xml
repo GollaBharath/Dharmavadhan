@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Dharma AI</string>
+    <string name="hint_phone">Phone number (10 digits)</string>
+    <string name="hint_otp">Enter 6-digit OTP</string>
+    <string name="btn_send_otp">Send OTP</string>
+    <string name="btn_verify">Verify &amp; Continue</string>
+    <string name="hint_message">Ask for guidance...</string>
+    <string name="btn_send">Send</string>
+    <string name="play_audio">Play audio</string>
+    <string name="status_connecting">Connecting to Dharma AI...</string>
+    <string name="daily_verse_channel">Daily Verse</string>
+</resources>

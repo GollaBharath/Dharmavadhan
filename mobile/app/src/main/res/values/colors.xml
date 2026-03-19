@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Primary saffron-inspired palette -->
+    <color name="primary">#D4580A</color>
+    <color name="primary_dark">#A34006</color>
+    <color name="primary_light">#FFB74D</color>
+    <color name="accent">#FFF8E7</color>
+
+    <!-- Backgrounds -->
+    <color name="background">#FFF9F4</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="surface_elevated">#FFFAF6</color>
+
+    <!-- Bubbles -->
+    <color name="bubble_user">#D4580A</color>
+    <color name="bubble_user_text">#FFFFFF</color>
+    <color name="bubble_assistant">#F5EDE0</color>
+    <color name="bubble_assistant_text">#2C1A0E</color>
+
+    <!-- Text -->
+    <color name="text_primary">#2C1A0E</color>
+    <color name="text_secondary">#7A5C44</color>
+    <color name="text_hint">#B0927A</color>
+
+    <!-- Verse tag -->
+    <color name="verse_tag_bg">#FFF0DC</color>
+    <color name="verse_tag_text">#A34006</color>
+
+    <!-- Status bar -->
+    <color name="status_bar">#A34006</color>
+</resources>
