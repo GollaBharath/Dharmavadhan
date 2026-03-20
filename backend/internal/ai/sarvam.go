@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"mime/multipart"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -69,10 +70,10 @@ func (s *SarvamClient) sarvamPost(ctx context.Context, endpoint string, reqBody 
 
 // TranslateRequest matches Sarvam /translate API.
 type TranslateRequest struct {
-	Input        string `json:"input"`
-	SourceLang   string `json:"source_language_code"`
-	TargetLang   string `json:"target_language_code"`
-	Mode         string `json:"mode"`
+	Input         string `json:"input"`
+	SourceLang    string `json:"source_language_code"`
+	TargetLang    string `json:"target_language_code"`
+	Mode          string `json:"mode"`
 	EnableCodeMix bool   `json:"enable_preprocessing"`
 }
 
@@ -114,11 +115,11 @@ func (s *SarvamClient) Translate(ctx context.Context, text, sourceLang, targetLa
 }
 
 // ---------------------------------------------------------------------------
-// LLM Completion (Sarvam-2B)
+// LLM Completion
 // ---------------------------------------------------------------------------
 
 type LLMMessage struct {
-	Role    string `json:"role"`    // "system", "user", "assistant"
+	Role    string `json:"role"` // "system", "user", "assistant"
 	Content string `json:"content"`
 }
 
@@ -137,14 +138,14 @@ type LLMResponse struct {
 	} `json:"choices"`
 }
 
-// Complete sends a chat completion request to Sarvam-2B.
+// Complete sends a chat completion request to Sarvam chat completions API.
 func (s *SarvamClient) Complete(ctx context.Context, messages []LLMMessage) (string, error) {
 	if s.apiKey == "" {
 		return "", fmt.Errorf("sarvam API key not configured")
 	}
 
 	reqBody := LLMRequest{
-		Model:       "sarvam-2b",
+		Model:       "sarvam-m",
 		Messages:    messages,
 		MaxTokens:   512,
 		Temperature: 0.7,
@@ -172,15 +173,15 @@ func (s *SarvamClient) Complete(ctx context.Context, messages []LLMMessage) (str
 // ---------------------------------------------------------------------------
 
 type TTSRequest struct {
-	Inputs        []string `json:"inputs"`
-	TargetLang    string   `json:"target_language_code"`
-	Speaker       string   `json:"speaker"`
-	Pitch         float64  `json:"pitch"`
-	Pace          float64  `json:"pace"`
-	Loudness      float64  `json:"loudness"`
-	SpeechSampleRate int   `json:"speech_sample_rate"`
-	EnablePreprocessing bool `json:"enable_preprocessing"`
-	Model         string   `json:"model"`
+	Inputs              []string `json:"inputs"`
+	TargetLang          string   `json:"target_language_code"`
+	Speaker             string   `json:"speaker"`
+	Pitch               float64  `json:"pitch"`
+	Pace                float64  `json:"pace"`
+	Loudness            float64  `json:"loudness"`
+	SpeechSampleRate    int      `json:"speech_sample_rate"`
+	EnablePreprocessing bool     `json:"enable_preprocessing"`
+	Model               string   `json:"model"`
 }
 
 type TTSResponse struct {
@@ -203,7 +204,7 @@ func (s *SarvamClient) TTS(ctx context.Context, text, langCode string) (string, 
 	reqBody := TTSRequest{
 		Inputs:              []string{text},
 		TargetLang:          langCode,
-		Speaker:             "meera",
+		Speaker:             "anushka",
 		Pitch:               0,
 		Pace:                1.0,
 		Loudness:            1.5,
@@ -267,15 +268,24 @@ func (s *SarvamClient) DetectLanguage(ctx context.Context, text string) (string,
 // ---------------------------------------------------------------------------
 
 type STTResponse struct {
-	Transcript   string `json:"transcript"`
+	Transcript string `json:"transcript"`
+	Text       string `json:"text"`
+	Utterance  string `json:"utterance"`
+	Data       struct {
+		Transcript string `json:"transcript"`
+		Text       string `json:"text"`
+	} `json:"data"`
+	Results []struct {
+		Transcript string `json:"transcript"`
+		Text       string `json:"text"`
+	} `json:"results"`
 	LanguageCode string `json:"language_code"`
 }
 
 // STT transcribes an audio file (WAV, MP3, MP4/M4A usually work with Sarvam).
 func (s *SarvamClient) STT(ctx context.Context, audioBytes []byte, filename, langCode string) (string, error) {
 	if s.apiKey == "" {
-		slog.Warn("Sarvam API key not set — STT skipped (returning dev mock)")
-		return "ये एक टेस्ट संदेश है (This is a dev mock voice transcription)", nil
+		return "", fmt.Errorf("sarvam API key not configured")
 	}
 
 	body := &bytes.Buffer{}
@@ -290,10 +300,10 @@ func (s *SarvamClient) STT(ctx context.Context, audioBytes []byte, filename, lan
 		return "", fmt.Errorf("stt: copy file data: %w", err)
 	}
 
-	// Add model field
-	_ = writer.WriteField("model", "saaras:v1")
-	// "auto" language detection is supported by Saaras
-	_ = writer.WriteField("language_code", langCode)
+	// Add model field.
+	_ = writer.WriteField("model", "saaras:v3")
+	// "auto" language detection is supported by Saaras.
+	_ = writer.WriteField("language_code", normalizeSTTLanguageCode(langCode))
 
 	if err := writer.Close(); err != nil {
 		return "", fmt.Errorf("stt: writer close: %w", err)
@@ -328,6 +338,79 @@ func (s *SarvamClient) STT(ctx context.Context, audioBytes []byte, filename, lan
 		return "", fmt.Errorf("stt: unmarshal: %w", err)
 	}
 
-	slog.Debug("STT complete", "transcript_len", len(result.Transcript))
-	return result.Transcript, nil
+	transcript := firstNonEmpty(
+		result.Transcript,
+		result.Text,
+		result.Utterance,
+		result.Data.Transcript,
+		result.Data.Text,
+		firstResultText(result.Results),
+	)
+	if transcript == "" {
+		preview := string(respBytes)
+		if len(preview) > 320 {
+			preview = preview[:320] + "..."
+		}
+		return "", fmt.Errorf("stt: empty transcript in response: %s", preview)
+	}
+
+	slog.Debug("STT complete", "transcript_len", len(transcript))
+	return transcript, nil
+}
+
+func firstResultText(results []struct {
+	Transcript string `json:"transcript"`
+	Text       string `json:"text"`
+}) string {
+	if len(results) == 0 {
+		return ""
+	}
+	for _, r := range results {
+		value := firstNonEmpty(r.Transcript, r.Text)
+		if value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		trimmed := strings.TrimSpace(v)
+		if trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func normalizeSTTLanguageCode(langCode string) string {
+	switch langCode {
+	case "hi-IN", "te-IN", "ta-IN", "kn-IN", "ml-IN", "bn-IN", "mr-IN", "gu-IN", "pa-IN", "od-IN", "en-IN", "auto":
+		return langCode
+	case "hi":
+		return "hi-IN"
+	case "te":
+		return "te-IN"
+	case "ta":
+		return "ta-IN"
+	case "kn":
+		return "kn-IN"
+	case "ml":
+		return "ml-IN"
+	case "bn":
+		return "bn-IN"
+	case "mr":
+		return "mr-IN"
+	case "gu":
+		return "gu-IN"
+	case "pa":
+		return "pa-IN"
+	case "or", "od":
+		return "od-IN"
+	case "en":
+		return "en-IN"
+	default:
+		return "auto"
+	}
 }

@@ -2,8 +2,11 @@ package auth
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	firebase "firebase.google.com/go/v4"
 	firebaseAuth "firebase.google.com/go/v4/auth"
@@ -64,9 +67,15 @@ type VerifiedToken struct {
 // VerifyIDToken verifies a Firebase ID token string and returns claims.
 func (f *FirebaseClient) VerifyIDToken(ctx context.Context, idToken string) (*VerifiedToken, error) {
 	if f.devMode {
-		// In dev mode, treat the token as a raw UID for testing
-		slog.Debug("DEV MODE: treating token as UID", "uid", idToken)
-		return &VerifiedToken{UID: idToken, Phone: ""}, nil
+		// In dev mode, extract UID from token without verification
+		// This allows testing with real Firebase tokens even without service account
+		uid := extractUIDFromToken(idToken)
+		slog.Debug("DEV MODE: extracted UID from token", "uid", uid)
+		return &VerifiedToken{UID: uid, Phone: ""}, nil
+	}
+
+	if f.client == nil {
+		return nil, fmt.Errorf("firebase client not initialized")
 	}
 
 	token, err := f.client.VerifyIDToken(ctx, idToken)
@@ -80,4 +89,44 @@ func (f *FirebaseClient) VerifyIDToken(ctx context.Context, idToken string) (*Ve
 		UID:   token.UID,
 		Phone: phone,
 	}, nil
+}
+
+// extractUIDFromToken extracts the UID from a JWT token without verification.
+// Used in dev mode to allow testing with real Firebase tokens.
+func extractUIDFromToken(idToken string) string {
+	// JWT format: header.payload.signature
+	parts := strings.Split(idToken, ".")
+	if len(parts) != 3 {
+		// If it's not a JWT, treat it as a plain UID (for simple dev testing)
+		if len(idToken) <= 128 {
+			return idToken
+		}
+		// If it's too long, hash it or truncate
+		return idToken[:128]
+	}
+
+	// Decode the payload (second part)
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		slog.Warn("Failed to decode JWT payload in dev mode", "err", err)
+		return "dev-user-" + parts[1][:20]
+	}
+
+	// Parse the JSON to extract user_id or sub
+	var claims map[string]interface{}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		slog.Warn("Failed to parse JWT claims in dev mode", "err", err)
+		return "dev-user-" + parts[1][:20]
+	}
+
+	// Try user_id first, then sub (both are used by Firebase)
+	if uid, ok := claims["user_id"].(string); ok {
+		return uid
+	}
+	if sub, ok := claims["sub"].(string); ok {
+		return sub
+	}
+
+	slog.Warn("No UID found in JWT claims")
+	return "dev-user-unknown"
 }

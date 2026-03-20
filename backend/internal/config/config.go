@@ -54,8 +54,11 @@ type Config struct {
 // Exits fatally if any required variable is missing.
 func Load() *Config {
 	// Load .env file if it exists (dev convenience — not required in prod)
+	// Try current directory first, then parent directory
 	if err := godotenv.Load(); err != nil {
-		slog.Info("No .env file found — reading from environment")
+		if err := godotenv.Load("../.env"); err != nil {
+			slog.Info("No .env file found — reading from environment")
+		}
 	}
 
 	cfg := &Config{

@@ -9,13 +9,16 @@ import com.dharmaai.app.data.api.ApiClient
 import com.dharmaai.app.data.api.ChatRequest
 import com.dharmaai.app.data.api.DharmaWebSocket
 import com.dharmaai.app.data.api.WsEvent
+import com.dharmaai.app.data.PreferencesManager
 import com.google.firebase.auth.FirebaseAuth
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
-import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.RequestBody.Companion.asRequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import javax.inject.Inject
 
@@ -26,6 +29,7 @@ data class ChatMessage(
     val role: String, // "user" or "assistant"
     val text: String = "",
     val verseId: String? = null,
+    val serverMessageId: String? = null,
     val audioUrl: String? = null,
     val isStreaming: Boolean = false
 )
@@ -33,7 +37,9 @@ data class ChatMessage(
 // ─── ViewModel ────────────────────────────────────────────────────────────────
 
 @HiltViewModel
-class ChatViewModel @Inject constructor() : ViewModel() {
+class ChatViewModel @Inject constructor(
+    private val prefsManager: PreferencesManager
+) : ViewModel() {
 
     private val TAG = "ChatViewModel"
 
@@ -52,12 +58,13 @@ class ChatViewModel @Inject constructor() : ViewModel() {
 
     // Current streaming assistant message ID
     private var streamingMessageId: String? = null
+    private var activeSessionId: String? = null
 
     fun connect() {
         val user = auth.currentUser ?: return
         user.getIdToken(false).addOnSuccessListener { result ->
             val token = result.token ?: return@addOnSuccessListener
-            wsClient = DharmaWebSocket(token).also { ws ->
+            wsClient = DharmaWebSocket(token, prefsManager.wsUrl).also { ws ->
                 ws.connect()
                 viewModelScope.launch { observeWebSocket(ws) }
             }
@@ -128,14 +135,16 @@ class ChatViewModel @Inject constructor() : ViewModel() {
                 val token = user.getIdToken(false).result?.token ?: return@launch
                 val response = ApiClient.api.sendMessage(
                     "Bearer $token",
-                    ChatRequest(message = text, language = userLanguage)
+                    ChatRequest(message = text, session_id = activeSessionId, language = userLanguage)
                 )
+                activeSessionId = response.session_id
                 val msgId = streamingMessageId ?: return@launch
                 _messages.value = _messages.value.map { msg ->
                     if (msg.id == msgId) msg.copy(
                         text = response.text,
                         verseId = response.verse_id,
-                        audioUrl = response.audio_url ?: response.audio_base64,
+                        serverMessageId = response.message_id,
+                        audioUrl = sanitizeAudioPayload(response.audio_url, response.audio_base64),
                         isStreaming = false
                     ) else msg
                 }
@@ -157,22 +166,37 @@ class ChatViewModel @Inject constructor() : ViewModel() {
                 val user = auth.currentUser ?: return@launch
                 val token = user.getIdToken(false).result?.token ?: return@launch
                 
-                val reqFile = okhttp3.RequestBody.create("audio/*".toMediaTypeOrNull(), audioFile)
+                val reqFile = audioFile.asRequestBody("audio/*".toMediaTypeOrNull())
                 val body = okhttp3.MultipartBody.Part.createFormData("audio", audioFile.name, reqFile)
-                val langReq = okhttp3.RequestBody.create("text/plain".toMediaTypeOrNull(), userLanguage)
+                val langReq = toSarvamLanguageCode(userLanguage)
+                    .toRequestBody("text/plain".toMediaTypeOrNull())
+                val sessionReq = activeSessionId
+                    ?.toRequestBody("text/plain".toMediaTypeOrNull())
                 
                 Log.d(TAG, "Sending voice via STT API...")
                 val response = ApiClient.api.sendVoiceMessage(
                     "Bearer $token",
                     body,
-                    langReq
+                    langReq,
+                    sessionReq
                 )
-                
-                val transcript = response.transcript
+
+                activeSessionId = response.session_id
+                val transcript = response.transcript.trim()
                 Log.d(TAG, "STT Result: $transcript")
-                
+
                 if (transcript.isNotBlank()) {
-                    sendMessage(transcript)
+                    _statusText.value = ""
+                    val userMsg = ChatMessage(role = "user", text = transcript)
+                    val assistantMsg = ChatMessage(
+                        role = "assistant",
+                        text = response.text,
+                        verseId = response.verse_id,
+                        serverMessageId = response.message_id,
+                        audioUrl = sanitizeAudioPayload(response.audio_url, response.audio_base64),
+                        isStreaming = false
+                    )
+                    _messages.value = _messages.value + userMsg + assistantMsg
                 } else {
                     addErrorMessage("Could not understand audio")
                 }
@@ -208,19 +232,57 @@ class ChatViewModel @Inject constructor() : ViewModel() {
     private fun completeStreamingMessage(verseId: String, serverId: String) {
         val id = streamingMessageId ?: return
         _messages.value = _messages.value.map { msg ->
-            if (msg.id == id) msg.copy(verseId = verseId, isStreaming = false)
+            if (msg.id == id) msg.copy(verseId = verseId, serverMessageId = serverId, isStreaming = false)
             else msg
         }
         streamingMessageId = null
     }
 
     private fun updateAudioUrl(messageId: String, url: String) {
-        // Find and update the message with matching server messageId
+        if (url.isBlank()) return
+
+        var updated = false
         _messages.value = _messages.value.map { msg ->
-            if (msg.verseId != null && msg.audioUrl == null && !msg.isStreaming)
+            if (msg.serverMessageId == messageId) {
+                updated = true
                 msg.copy(audioUrl = url)
-            else msg
+            } else {
+                msg
+            }
         }
+
+        // Fallback for dev flows where server does not send a stable message ID.
+        if (!updated) {
+            val lastIdx = _messages.value.indexOfLast { it.role == "assistant" && !it.isStreaming }
+            if (lastIdx >= 0) {
+                val mutable = _messages.value.toMutableList()
+                mutable[lastIdx] = mutable[lastIdx].copy(audioUrl = url)
+                _messages.value = mutable
+            }
+        }
+    }
+
+    private fun toSarvamLanguageCode(language: String): String {
+        return when (language.lowercase()) {
+            "hi", "hi-in" -> "hi-IN"
+            "te", "te-in" -> "te-IN"
+            "ta", "ta-in" -> "ta-IN"
+            "kn", "kn-in" -> "kn-IN"
+            "ml", "ml-in" -> "ml-IN"
+            "bn", "bn-in" -> "bn-IN"
+            "gu", "gu-in" -> "gu-IN"
+            "mr", "mr-in" -> "mr-IN"
+            "pa", "pa-in" -> "pa-IN"
+            "or", "od", "or-in", "od-in" -> "od-IN"
+            "en", "en-in" -> "en-IN"
+            else -> "en-IN"
+        }
+    }
+
+    private fun sanitizeAudioPayload(audioUrl: String?, audioBase64: String?): String? {
+        if (!audioUrl.isNullOrBlank()) return audioUrl
+        if (!audioBase64.isNullOrBlank()) return audioBase64
+        return null
     }
 
     private fun addErrorMessage(text: String) {

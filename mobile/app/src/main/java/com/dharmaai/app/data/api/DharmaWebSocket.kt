@@ -22,7 +22,7 @@ sealed class WsEvent {
 
 // ─── WebSocket Client ─────────────────────────────────────────────────────────
 
-class DharmaWebSocket(private val authToken: String) {
+class DharmaWebSocket(private val authToken: String, private val wsUrl: String = BuildConfig.WS_URL) {
 
     private val TAG = "DharmaWebSocket"
 
@@ -34,7 +34,7 @@ class DharmaWebSocket(private val authToken: String) {
 
     fun connect(sessionId: String? = null) {
         val url = buildString {
-            append(BuildConfig.WS_URL)
+            append(wsUrl)
             if (sessionId != null) append("?session_id=$sessionId")
         }
 

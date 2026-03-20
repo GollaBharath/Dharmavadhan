@@ -60,6 +60,14 @@ func (h *AuthHandler) Verify(c *fiber.Ctx) error {
 		})
 	}
 
+	// Check if database is available
+	if h.pool == nil {
+		slog.Error("Database not available")
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+			"error": "database not available",
+		})
+	}
+
 	// Upsert user in PostgreSQL
 	var userID string
 	var language string

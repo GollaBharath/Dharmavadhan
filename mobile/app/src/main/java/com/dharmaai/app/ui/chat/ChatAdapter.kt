@@ -1,9 +1,13 @@
 package com.dharmaai.app.ui.chat
 
 import android.content.Context
+import android.net.Uri
+import android.util.Base64
+import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Toast
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.recyclerview.widget.DiffUtil
@@ -11,9 +15,11 @@ import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.dharmaai.app.databinding.ItemMessageAssistantBinding
 import com.dharmaai.app.databinding.ItemMessageUserBinding
+import java.io.File
 
 private const val VIEW_USER = 0
 private const val VIEW_ASSISTANT = 1
+private const val AUDIO_TAG = "ChatAdapter"
 
 class ChatAdapter(
     private val onPlayAudio: (String) -> Unit
@@ -63,24 +69,75 @@ class ChatAdapter(
                 binding.tvVerseId.visibility = View.GONE
             }
 
-            // Audio play button
-            if (msg.audioUrl != null) {
-                binding.btnPlay.visibility = View.VISIBLE
+            // Audio control state.
+            if (msg.isStreaming) {
+                binding.btnPlay.visibility = View.GONE
+                return
+            }
+
+            binding.btnPlay.visibility = View.VISIBLE
+            if (!msg.audioUrl.isNullOrBlank()) {
+                binding.btnPlay.text = "▶ PLAY"
+                binding.btnPlay.isEnabled = true
+                binding.btnPlay.alpha = 1.0f
                 binding.btnPlay.setOnClickListener {
-                    playAudio(binding.root.context, msg.audioUrl)
+                    val audio = msg.audioUrl
+                    if (audio.isNullOrBlank()) {
+                        Toast.makeText(binding.root.context, "Audio is not ready yet", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    onPlayAudio(audio)
+                    playAudio(binding.root.context, audio)
                 }
             } else {
-                binding.btnPlay.visibility = View.GONE
+                binding.btnPlay.text = "AUDIO N/A"
+                binding.btnPlay.isEnabled = false
+                binding.btnPlay.alpha = 0.7f
+                binding.btnPlay.setOnClickListener(null)
             }
         }
 
         private fun playAudio(context: Context, url: String) {
-            exoPlayer?.release()
-            exoPlayer = ExoPlayer.Builder(context).build().apply {
-                setMediaItem(MediaItem.fromUri(url))
-                prepare()
-                play()
+            try {
+                val uri = resolvePlayableUri(context, url)
+                exoPlayer?.release()
+                exoPlayer = ExoPlayer.Builder(context).build().apply {
+                    setMediaItem(MediaItem.fromUri(uri))
+                    prepare()
+                    playWhenReady = true
+                    play()
+                }
+            } catch (e: Exception) {
+                Log.e(AUDIO_TAG, "Audio playback failed", e)
+                Toast.makeText(context, "Audio playback failed", Toast.LENGTH_SHORT).show()
             }
+        }
+
+        private fun resolvePlayableUri(context: Context, audio: String): Uri {
+            val trimmed = audio.trim()
+            if (
+                trimmed.startsWith("http://") ||
+                trimmed.startsWith("https://") ||
+                trimmed.startsWith("file://") ||
+                trimmed.startsWith("content://")
+            ) {
+                return Uri.parse(trimmed)
+            }
+
+            val base64Data = if (trimmed.startsWith("data:audio")) {
+                trimmed.substringAfter("base64,", "")
+            } else {
+                trimmed
+            }
+
+            if (base64Data.isBlank()) {
+                throw IllegalArgumentException("Empty audio payload")
+            }
+
+            val decoded = Base64.decode(base64Data, Base64.DEFAULT)
+            val outFile = File(context.cacheDir, "tts_${System.currentTimeMillis()}.wav")
+            outFile.writeBytes(decoded)
+            return Uri.fromFile(outFile)
         }
 
         fun releasePlayer() {

@@ -109,8 +109,12 @@ func (q *QdrantClient) Search(ctx context.Context, vector []float32, limit int, 
 	var chunks []RetrievedChunk
 	for _, r := range result.Result {
 		p := r.Payload
+		payloadID := getString(p, "id")
+		if payloadID == "" {
+			payloadID = fmt.Sprintf("%v", r.ID)
+		}
 		chunk := RetrievedChunk{
-			ID:     fmt.Sprintf("%v", r.ID),
+			ID:     payloadID,
 			Score:  r.Score,
 			Source: getString(p, "source"),
 			Book:   getString(p, "book"),

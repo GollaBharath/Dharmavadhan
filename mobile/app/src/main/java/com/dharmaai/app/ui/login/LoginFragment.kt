@@ -11,6 +11,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.navigation.fragment.findNavController
 import com.dharmaai.app.R
 import com.dharmaai.app.databinding.FragmentLoginBinding
+import com.dharmaai.app.ui.settings.SettingsDialog
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.PhoneAuthCredential
 import com.google.firebase.auth.PhoneAuthOptions
@@ -42,6 +43,10 @@ class LoginFragment : Fragment() {
         if (auth.currentUser != null) {
             findNavController().navigate(R.id.action_login_to_chat)
             return
+        }
+
+        binding.btnSettings.setOnClickListener {
+            SettingsDialog().show(parentFragmentManager, "settings")
         }
 
         binding.btnSendOtp.setOnClickListener {

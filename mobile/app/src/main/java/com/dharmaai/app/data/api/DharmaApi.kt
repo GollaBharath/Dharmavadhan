@@ -46,7 +46,18 @@ data class ChatResponse(
 
 data class LanguageRequest(val language: String)
 data class Session(val id: String, val created_at: String, val last_active: String)
-data class VoiceResponse(val transcript: String)
+data class VoiceResponse(
+    val session_id: String,
+    val message_id: String,
+    val transcript: String,
+    val text: String,
+    val verse_id: String?,
+    val audio_url: String?,
+    val audio_base64: String?,
+    val source: String?,
+    val sanskrit: String?,
+    val latency_ms: Long
+)
 
 // ─── API Interface ────────────────────────────────────────────────────────────
 
@@ -72,7 +83,8 @@ interface DharmaApi {
     suspend fun sendVoiceMessage(
         @Header("Authorization") token: String,
         @Part audio: MultipartBody.Part,
-        @Part("language") language: RequestBody
+        @Part("language") language: RequestBody,
+        @Part("session_id") sessionId: RequestBody?
     ): VoiceResponse
 
     @GET("api/sessions")
@@ -85,6 +97,8 @@ interface DharmaApi {
 // ─── Retrofit Factory ─────────────────────────────────────────────────────────
 
 object ApiClient {
+    private var baseUrl: String = BuildConfig.BACKEND_URL
+
     private val loggingInterceptor = HttpLoggingInterceptor().apply {
         level = HttpLoggingInterceptor.Level.BODY
     }
@@ -96,10 +110,15 @@ object ApiClient {
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    val api: DharmaApi = Retrofit.Builder()
-        .baseUrl(BuildConfig.BACKEND_URL + "/")
-        .client(okhttp)
-        .addConverterFactory(GsonConverterFactory.create())
-        .build()
-        .create(DharmaApi::class.java)
+    fun setBaseUrl(url: String) {
+        baseUrl = url
+    }
+
+    val api: DharmaApi
+        get() = Retrofit.Builder()
+            .baseUrl("$baseUrl/")
+            .client(okhttp)
+            .addConverterFactory(GsonConverterFactory.create())
+            .build()
+            .create(DharmaApi::class.java)
 }

@@ -3,7 +3,9 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
+	"strings"
 	"time"
 
 	"dharmaai/backend/internal/ai"
@@ -44,15 +46,16 @@ type MessageRequest struct {
 
 // MessageResponse is returned from POST /api/chat/message.
 type MessageResponse struct {
-	SessionID    string `json:"session_id"`
-	MessageID    string `json:"message_id"`
-	Text         string `json:"text"`          // Response in user's language
-	VerseID      string `json:"verse_id"`      // e.g. "gita-2-47"
-	AudioURL     string `json:"audio_url"`     // R2 URL (if TTS succeeded)
-	AudioBase64  string `json:"audio_base64"`  // Base64 WAV for direct playback
-	Source       string `json:"source"`        // "Bhagavad Gita" / "Ramayana" / "Mahabharata"
-	Sanskrit     string `json:"sanskrit"`      // Sanskrit text if available
-	LatencyMs    int64  `json:"latency_ms"`    // Total pipeline latency
+	SessionID   string `json:"session_id"`
+	MessageID   string `json:"message_id"`
+	Transcript  string `json:"transcript,omitempty"`
+	Text        string `json:"text"`         // Response in user's language
+	VerseID     string `json:"verse_id"`     // e.g. "gita-2-47"
+	AudioURL    string `json:"audio_url"`    // R2 URL (if TTS succeeded)
+	AudioBase64 string `json:"audio_base64"` // Base64 WAV for direct playback
+	Source      string `json:"source"`       // "Bhagavad Gita" / "Ramayana" / "Mahabharata"
+	Sanskrit    string `json:"sanskrit"`     // Sanskrit text if available
+	LatencyMs   int64  `json:"latency_ms"`   // Total pipeline latency
 }
 
 // Message godoc
@@ -97,12 +100,14 @@ func (h *ChatHandler) Message(c *fiber.Ctx) error {
 
 	// Load recent conversation history from Redis cache
 	history := h.getConversationHistory(c.Context(), sessionID)
+	recentVerseIDs := h.getRecentVerseIDs(c.Context(), sessionID, 3)
 
 	// ─── Run RAG pipeline ─────────────────────────────────────────────────
 	ragReq := ai.RAGRequest{
 		UserMessage:         req.Message,
 		UserLanguage:        userLang,
 		ConversationHistory: history,
+		RecentVerseIDs:      recentVerseIDs,
 		IsDistress:          isDistress,
 		IsMedical:           isMedical,
 	}
@@ -301,7 +306,15 @@ func (h *ChatHandler) Sessions(c *fiber.Ctx) error {
 // POST /api/chat/voice
 // Receives multipart/form-data audio, transcodes to text via Sarvam STT.
 func (h *ChatHandler) Voice(c *fiber.Ctx) error {
-	lang := c.FormValue("language", "hi-IN")
+	start := time.Now()
+
+	firebaseUID, ok := c.Locals("firebase_uid").(string)
+	if !ok || firebaseUID == "" {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "authentication required"})
+	}
+
+	lang := c.FormValue("language", "auto")
+	sessionID := c.FormValue("session_id", "")
 
 	file, err := c.FormFile("audio")
 	if err != nil {
@@ -314,18 +327,163 @@ func (h *ChatHandler) Voice(c *fiber.Ctx) error {
 	}
 	defer f.Close()
 
-	audioBytes := make([]byte, file.Size)
-	if _, err := f.Read(audioBytes); err != nil {
+	audioBytes, err := io.ReadAll(f)
+	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to read audio file"})
+	}
+	if len(audioBytes) == 0 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "empty audio file"})
+	}
+	if len(audioBytes) > 25*1024*1024 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "audio file too large (max 25MB)"})
 	}
 
 	transcript, err := h.sarvam.STT(c.Context(), audioBytes, file.Filename, lang)
 	if err != nil {
-		slog.Error("Voice STT failed", "err", err)
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "speech-to-text failed"})
+		slog.Warn("Voice STT failed on first attempt", "err", err)
+		transcript, err = h.sarvam.STT(c.Context(), audioBytes, file.Filename, lang)
+		if err != nil {
+			slog.Error("Voice STT failed", "err", err)
+			return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": "speech-to-text failed"})
+		}
+	}
+	transcript = strings.TrimSpace(transcript)
+	if transcript == "" {
+		slog.Error("Voice STT returned empty transcript")
+		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": "speech-to-text returned empty transcript"})
 	}
 
-	return c.JSON(fiber.Map{
-		"transcript": transcript,
-	})
+	if sessionID == "" {
+		sessionID = h.createSession(c.Context(), firebaseUID)
+	}
+
+	userLang := lang
+	if userLang == "" || userLang == "auto" {
+		userLang = h.getUserLanguage(c.Context(), firebaseUID)
+	}
+
+	isDistress := middleware.ContainsDistress(transcript)
+	isMedical := containsProfessionalAdviceKeywords(transcript)
+	history := h.getConversationHistory(c.Context(), sessionID)
+	recentVerseIDs := h.getRecentVerseIDs(c.Context(), sessionID, 3)
+
+	ragReq := ai.RAGRequest{
+		UserMessage:         transcript,
+		UserLanguage:        userLang,
+		ConversationHistory: history,
+		RecentVerseIDs:      recentVerseIDs,
+		IsDistress:          isDistress,
+		IsMedical:           isMedical,
+	}
+
+	ragResult, err := h.rag.Run(c.Context(), ragReq)
+	if err != nil {
+		slog.Error("Voice RAG pipeline failed", "err", err, "uid", firebaseUID)
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+			"error": "could not generate a response — please try again",
+		})
+	}
+
+	audioURL := ""
+	if ragResult.AudioBase64 != "" && h.storage != nil {
+		audioURL, err = h.storage.UploadAudio(c.Context(), ragResult.AudioBase64, sessionID)
+		if err != nil {
+			slog.Warn("Voice audio upload failed — returning base64 directly", "err", err)
+		}
+	}
+
+	var msgID string
+	if h.pool != nil {
+		msgID = h.persistMessages(c.Context(), sessionID, transcript, ragResult, audioURL)
+	}
+
+	h.updateConversationHistory(c.Context(), sessionID, transcript, ragResult.EnglishResponse)
+
+	resp := MessageResponse{
+		SessionID:  sessionID,
+		MessageID:  msgID,
+		Transcript: transcript,
+		Text:       ragResult.TextResponse,
+		VerseID:    ragResult.VerseID,
+		AudioURL:   audioURL,
+		LatencyMs:  time.Since(start).Milliseconds(),
+	}
+
+	if audioURL == "" && ragResult.AudioBase64 != "" {
+		resp.AudioBase64 = ragResult.AudioBase64
+	}
+
+	if ragResult.TopChunk != nil {
+		resp.Source = ragResult.TopChunk.Source
+		resp.Sanskrit = ragResult.TopChunk.Sanskrit
+	}
+
+	slog.Info("Voice message served",
+		"session", sessionID[:min(8, len(sessionID))],
+		"latency_ms", resp.LatencyMs,
+		"verse", resp.VerseID,
+		"distress", isDistress,
+	)
+
+	return c.JSON(resp)
+}
+
+func containsProfessionalAdviceKeywords(text string) bool {
+	lower := strings.ToLower(text)
+	keywords := []string{"medicine", "doctor", "lawyer", "legal", "invest", "stock market", "loan"}
+	for _, kw := range keywords {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *ChatHandler) getRecentVerseIDs(ctx context.Context, sessionID string, limit int) []string {
+	if h.pool == nil || sessionID == "" || limit <= 0 {
+		return nil
+	}
+
+	rows, err := h.pool.Query(ctx, `
+		SELECT verse_id
+		FROM messages
+		WHERE session_id = $1
+		  AND role = 'assistant'
+		  AND verse_id IS NOT NULL
+		  AND verse_id <> ''
+		ORDER BY created_at DESC
+		LIMIT $2
+	`, sessionID, limit)
+	if err != nil {
+		slog.Warn("Failed to load recent verse ids", "session", sessionID, "err", err)
+		return nil
+	}
+	defer rows.Close()
+
+	seen := make(map[string]struct{}, limit)
+	ids := make([]string, 0, limit)
+	for rows.Next() {
+		var verseID string
+		if scanErr := rows.Scan(&verseID); scanErr != nil {
+			continue
+		}
+		verseID = strings.TrimSpace(verseID)
+		if verseID == "" {
+			continue
+		}
+		if _, exists := seen[verseID]; exists {
+			continue
+		}
+		seen[verseID] = struct{}{}
+		ids = append(ids, verseID)
+	}
+
+	return ids
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

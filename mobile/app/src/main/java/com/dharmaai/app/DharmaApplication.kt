@@ -4,13 +4,23 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
+import com.dharmaai.app.data.PreferencesManager
+import com.dharmaai.app.data.api.ApiClient
 import dagger.hilt.android.HiltAndroidApp
+import javax.inject.Inject
 
 @HiltAndroidApp
 class DharmaApplication : Application() {
 
+    @Inject
+    lateinit var prefsManager: PreferencesManager
+
     override fun onCreate() {
         super.onCreate()
+
+        // Initialize API base URL from preferences
+        ApiClient.setBaseUrl(prefsManager.backendUrl)
+
         setupNotificationChannels()
         setupPostHog()
     }

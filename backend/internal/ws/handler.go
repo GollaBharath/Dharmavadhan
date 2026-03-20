@@ -71,6 +71,7 @@ func (h *Handler) handleMessage(sessionID, userUID string, msg InboundMessage) {
 		UserLanguage: msg.Language,
 		IsDistress:   isDistress,
 	}
+	ragReq.RecentVerseIDs = h.getRecentVerseIDs(ctx, sessionID, 3)
 
 	// Load conversation history from Redis
 	if h.cache != nil {
@@ -110,8 +111,25 @@ func (h *Handler) handleMessage(sessionID, userUID string, msg InboundMessage) {
 				audioURL, err := h.storage.UploadAudio(ctx, result.AudioBase64, sessionID)
 				if err != nil {
 					slog.Warn("WS audio upload failed", "err", err)
+					// Fall back to inline data URI in dev or storage failures.
+					h.hub.Send(sessionID, OutboundMessage{
+						Type:      MsgAudioReady,
+						URL:       "data:audio/wav;base64," + result.AudioBase64,
+						MessageID: msgID,
+					})
 					return
 				}
+
+				if audioURL == "" {
+					slog.Info("WS audio upload returned empty URL — using data URI fallback")
+					h.hub.Send(sessionID, OutboundMessage{
+						Type:      MsgAudioReady,
+						URL:       "data:audio/wav;base64," + result.AudioBase64,
+						MessageID: msgID,
+					})
+					return
+				}
+
 				h.hub.Send(sessionID, OutboundMessage{Type: MsgAudioReady, URL: audioURL, MessageID: msgID})
 				if h.pool != nil && msgID != "" {
 					_, _ = h.pool.Exec(ctx, `UPDATE messages SET audio_url = $1 WHERE id = $2`, audioURL, msgID)
@@ -191,4 +209,45 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func (h *Handler) getRecentVerseIDs(ctx context.Context, sessionID string, limit int) []string {
+	if h.pool == nil || sessionID == "" || limit <= 0 {
+		return nil
+	}
+
+	rows, err := h.pool.Query(ctx, `
+		SELECT verse_id
+		FROM messages
+		WHERE session_id = $1
+		  AND role = 'assistant'
+		  AND verse_id IS NOT NULL
+		  AND verse_id <> ''
+		ORDER BY created_at DESC
+		LIMIT $2
+	`, sessionID, limit)
+	if err != nil {
+		slog.Warn("WS recent verse lookup failed", "session", sessionID, "err", err)
+		return nil
+	}
+	defer rows.Close()
+
+	seen := make(map[string]struct{}, limit)
+	ids := make([]string, 0, limit)
+	for rows.Next() {
+		var verseID string
+		if scanErr := rows.Scan(&verseID); scanErr != nil {
+			continue
+		}
+		if verseID == "" {
+			continue
+		}
+		if _, exists := seen[verseID]; exists {
+			continue
+		}
+		seen[verseID] = struct{}{}
+		ids = append(ids, verseID)
+	}
+
+	return ids
 }

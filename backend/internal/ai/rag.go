@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"time"
 
@@ -40,6 +41,7 @@ type RAGRequest struct {
 	UserMessage         string       // raw user input (any language)
 	UserLanguage        string       // 2-letter code e.g. "hi", "te", "en"
 	ConversationHistory []LLMMessage // last N messages for context
+	RecentVerseIDs      []string     // recent verse IDs from this session to avoid repeats
 	IsDistress          bool         // set by moderation middleware
 	IsMedical           bool         // set by moderation middleware
 }
@@ -90,16 +92,18 @@ func (r *RAGPipeline) Run(ctx context.Context, req RAGRequest) (*RAGResponse, er
 
 	// ─── Stage 3: Check Redis cache ────────────────────────────────────────
 	cacheKey := fmt.Sprintf("rag:%x", strings.ToLower(strings.TrimSpace(englishQuery)))
-	if r.cache != nil && !req.IsDistress {
+	if r.cache != nil && !req.IsDistress && len(req.RecentVerseIDs) == 0 {
 		if cached, ok, _ := r.cache.Get(ctx, cacheKey); ok {
 			var cachedResponse RAGResponse
 			if err := json.Unmarshal([]byte(cached), &cachedResponse); err == nil {
-				slog.Info("RAG cache hit", "key", cacheKey[:16])
+				cachedResponse.EnglishResponse = sanitizeLLMOutput(cachedResponse.EnglishResponse)
+				cachedResponse.TextResponse = sanitizeLLMOutput(cachedResponse.TextResponse)
+				slog.Info("RAG cache hit", "key", cacheKey[:min(16, len(cacheKey))])
 				// Still need to translate cached English response to user language
 				if userLangBCP47 != "en-IN" {
 					translated, err := r.sarvam.Translate(ctx, cachedResponse.EnglishResponse, "en-IN", userLangBCP47)
 					if err == nil {
-						cachedResponse.TextResponse = translated
+						cachedResponse.TextResponse = sanitizeLLMOutput(translated)
 					}
 				} else {
 					cachedResponse.TextResponse = cachedResponse.EnglishResponse
@@ -130,6 +134,7 @@ func (r *RAGPipeline) Run(ctx context.Context, req RAGRequest) (*RAGResponse, er
 	if len(chunks) == 0 {
 		chunks, _ = r.qdrant.Search(ctx, vector, 3, 0.50)
 	}
+	chunks = reorderChunksByRecentVerseIDs(chunks, req.RecentVerseIDs)
 	latency["search_ms"] = time.Since(t).Milliseconds()
 	slog.Info("Retrieved chunks", "count", len(chunks))
 
@@ -172,6 +177,7 @@ func (r *RAGPipeline) Run(ctx context.Context, req RAGRequest) (*RAGResponse, er
 			englishResponse = "I am Dharma, your spiritual companion. The sacred texts of India hold wisdom for every moment of life. Please ask me about the Bhagavad Gita, Ramayana, or Mahabharata."
 		}
 	}
+	englishResponse = sanitizeLLMOutput(englishResponse)
 	latency["llm_ms"] = time.Since(t).Milliseconds()
 	result.EnglishResponse = englishResponse
 
@@ -188,7 +194,7 @@ func (r *RAGPipeline) Run(ctx context.Context, req RAGRequest) (*RAGResponse, er
 		if err != nil {
 			slog.Warn("Response translation failed — returning English", "err", err)
 		} else {
-			finalResponse = translated
+			finalResponse = sanitizeLLMOutput(translated)
 		}
 	}
 	latency["translate_out_ms"] = time.Since(t).Milliseconds()
@@ -204,7 +210,7 @@ func (r *RAGPipeline) Run(ctx context.Context, req RAGRequest) (*RAGResponse, er
 	result.AudioBase64 = audioBase64
 
 	// ─── Cache the result ──────────────────────────────────────────────────
-	if r.cache != nil && !req.IsDistress {
+	if r.cache != nil && !req.IsDistress && len(req.RecentVerseIDs) == 0 {
 		if data, err := json.Marshal(result); err == nil {
 			_ = r.cache.Set(ctx, cacheKey, string(data), 24*time.Hour)
 		}
@@ -236,4 +242,48 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+var thinkBlockPattern = regexp.MustCompile(`(?is)<think>.*?</think>`)
+
+func sanitizeLLMOutput(text string) string {
+	if text == "" {
+		return text
+	}
+	cleaned := thinkBlockPattern.ReplaceAllString(text, "")
+	cleaned = strings.TrimSpace(cleaned)
+	return cleaned
+}
+
+func reorderChunksByRecentVerseIDs(chunks []RetrievedChunk, recentVerseIDs []string) []RetrievedChunk {
+	if len(chunks) < 2 || len(recentVerseIDs) == 0 {
+		return chunks
+	}
+
+	recent := make(map[string]struct{}, len(recentVerseIDs))
+	for _, id := range recentVerseIDs {
+		trimmed := strings.TrimSpace(strings.ToLower(id))
+		if trimmed != "" {
+			recent[trimmed] = struct{}{}
+		}
+	}
+	if len(recent) == 0 {
+		return chunks
+	}
+
+	firstID := strings.ToLower(strings.TrimSpace(chunks[0].ID))
+	if _, seen := recent[firstID]; !seen {
+		return chunks
+	}
+
+	for i := 1; i < len(chunks); i++ {
+		id := strings.ToLower(strings.TrimSpace(chunks[i].ID))
+		if _, seen := recent[id]; seen {
+			continue
+		}
+		chunks[0], chunks[i] = chunks[i], chunks[0]
+		break
+	}
+
+	return chunks
 }
